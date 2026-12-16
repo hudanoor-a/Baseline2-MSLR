@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -181,17 +182,32 @@ def run(fold, stage, repo, fold_dir=None, resume=None, evaluate_test=False):
         return value
 
     @torch.inference_mode()
-    def evaluate(examples, cache=None):
+    def evaluate(examples, cache=None, timings=None):
         model.eval()
         predictions = []
+        ctc_losses = []
         for row in examples:
-            logits = forward(row, None if cache is None else cache[row["take_id"]])
+            clip = None if cache is None else cache[row["take_id"]]
+            if timings is not None:
+                clip = features(row)
+                torch.cuda.synchronize(device)
+                started = time.perf_counter()
+            logits = forward(row, clip)
             if not torch.isfinite(logits).all().item():
                 raise RuntimeError(f"Nonfinite predictions: {row['take_id']}")
             path = logits[0].argmax(-1).tolist()
             hyp = [classes[token] for i, token in enumerate(path)
                    if token and (i == 0 or path[i - 1] != token)]
+            if timings is not None:
+                torch.cuda.synchronize(device)
+                timings.append((time.perf_counter() - started) * 1000)
             ref = row["gloss"].split()
+            labels = [vocab.get(word, 1) for word in ref]
+            required = len(labels) + sum(a == b for a, b in zip(labels, labels[1:]))
+            if labels and logits.shape[1] >= required:
+                loss = criterion(logits.float().log_softmax(-1).transpose(0, 1),
+                                 torch.tensor(labels, device=device), [logits.shape[1]], [len(labels)])
+                ctc_losses.append(loss.item())
             s, d, ins = edits(ref, hyp)
             predictions.append(dict(take_id=row["take_id"], signer_id=row["signer_id"],
                                     reference=row["gloss"], prediction=" ".join(hyp),
@@ -202,12 +218,16 @@ def run(fold, stage, repo, fold_dir=None, resume=None, evaluate_test=False):
         totals["wer_percent"] = 100 * sum(totals[k] for k in
             ("substitutions", "deletions", "insertions")) / totals["reference_glosses"]
         totals["takes"] = len(predictions)
+        totals["ctc_loss_takes"] = len(ctc_losses)
+        totals["mean_ctc_loss"] = sum(ctc_losses) / len(ctc_losses) if ctc_losses else None
         return totals, predictions
 
     output = WORK / f"mslr_fold_{fold}_{stage}"
     output.mkdir(parents=True, exist_ok=True)
     config = dict(fold=fold, manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
                   mapping=mapping, vocabulary=vocab, source_commit=COMMIT, lr=LR, seed=SEED,
+                  trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
+                  total_parameters=sum(p.numel() for p in model.parameters()),
                   training_ctc_exclusions=skipped, counts={s: len(partitions[s]) for s in SPLITS})
     print(config["counts"], "training exclusions:", skipped, flush=True)
     write_json(output / "run_config.json", config)
@@ -254,7 +274,9 @@ def run(fold, stage, repo, fold_dir=None, resume=None, evaluate_test=False):
         if resume is None:
             resume = one(p for p in INPUT.rglob("last.pt") if p.parent.name == f"mslr_fold_{fold}_initial")
         state = torch.load(resume, map_location="cpu", weights_only=True)
-        if state["epoch"] != 20 or state["config"] != config:
+        legacy_keys = {"trainable_parameters", "total_parameters"} - state["config"].keys()
+        resume_config = {key: value for key, value in config.items() if key not in legacy_keys}
+        if state["epoch"] != 20 or state["config"] != resume_config:
             raise ValueError("Expected matching epoch-20 checkpoint for this fold")
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
@@ -264,13 +286,15 @@ def run(fold, stage, repo, fold_dir=None, resume=None, evaluate_test=False):
         history = state["history"]
         best_wer = state["best_wer"]
         best = torch.load(resume.with_name("best.pt"), map_location="cpu", weights_only=True)
-        assert best["config"] == config and best["dev"]["wer_percent"] == best_wer
+        assert best["config"] == resume_config and best["dev"]["wer_percent"] == best_wer
+        best["config"] = config
         save("best.pt", best)
         write_csv(output / "dev_predictions_best.csv", best["predictions"])
         del state, best
 
     train = partitions["train"]
     for epoch in range(first, last + 1):
+        started = time.perf_counter()
         model.train()
         total = 0.0
         for step, index in enumerate(torch.randperm(len(train), generator=shuffle).tolist(), 1):
@@ -278,7 +302,8 @@ def run(fold, stage, repo, fold_dir=None, resume=None, evaluate_test=False):
             if step % 1000 == 0:
                 print(f"Epoch {epoch} | {step}/{len(train)} | CTC {total / step:.4f}", flush=True)
         dev, predictions = evaluate(partitions["dev"])
-        history.append(dict(epoch=epoch, train_mean_ctc_loss=total / len(train), dev=dev))
+        history.append(dict(epoch=epoch, train_mean_ctc_loss=total / len(train), dev=dev,
+                            epoch_seconds=time.perf_counter() - started))
         if dev["wer_percent"] < best_wer:
             best_wer = dev["wer_percent"]
             save("best.pt", dict(model=model.state_dict(), epoch=epoch, dev=dev,
@@ -293,7 +318,26 @@ def run(fold, stage, repo, fold_dir=None, resume=None, evaluate_test=False):
     if stage == "continuation" and evaluate_test:
         best = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
         model.load_state_dict(best["model"])
-        metrics, predictions = evaluate(partitions["test"])
+        warmup = partitions["test"][:5]
+        evaluate(warmup)
+        timings = []
+        metrics, predictions = evaluate(partitions["test"], timings=timings)
+        profile_clip = torch.zeros((1, 128, 172), device=device)
+        with torch.inference_mode(), torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU], with_flops=True
+        ) as profile:
+            model(profile_clip)
+        write_json(output / "efficiency.json", dict(
+            hardware=torch.cuda.get_device_name(device), pytorch=str(torch.__version__),
+            cuda=torch.version.cuda, dtype="FP32", batch_size=1, warmup_takes=len(warmup),
+            timed_takes=len(timings), median_ms=float(np.median(timings)),
+            p95_ms=float(np.percentile(timings, 95)),
+            mean_ms=float(np.mean(timings)),
+            timing_boundary="prepared CPU features through transfer, model, greedy CTC decode and synchronization",
+            profiler_input=[1, 128, 172],
+            profiler_supported_flops=sum(event.flops for event in profile.key_averages()),
+            flops_scope="PyTorch profiler supported operators only, forward through logits"
+        ))
         result = dict(fold=fold, selected_epoch=best["epoch"], dev=best["dev"], test=metrics)
         write_csv(output / "test_predictions.csv", predictions)
         write_json(output / "test_metrics.json", result)
