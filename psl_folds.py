@@ -86,15 +86,17 @@ def edits(ref, hyp):
     return previous[-1]
 
 
-def run(fold, stage, repo, fold_dir=None, resume=None, evaluate_test=False):
+def run(fold, stage, repo, fold_dir=None, resume=None, evaluate_test=False, epochs=None):
     import numpy as np
     import torch
     from torch import nn
 
     if fold not in range(len(FOLDS)):
         raise ValueError(f"Unknown fold {fold}")
-    if stage not in {"smoke", "initial", "continuation"}:
+    if stage not in {"smoke", "initial", "continuation", "full"}:
         raise ValueError(f"Unknown stage {stage}")
+    if stage == "full" and (type(epochs) is not int or not 35 <= epochs <= 40):
+        raise ValueError("Set the full-run epoch budget to an integer from 35 to 40")
     if not torch.cuda.is_available():
         raise RuntimeError("Enable a Kaggle GPU")
     device = torch.device("cuda")
@@ -223,6 +225,8 @@ def run(fold, stage, repo, fold_dir=None, resume=None, evaluate_test=False):
         return totals, predictions
 
     output = WORK / f"mslr_fold_{fold}_{stage}"
+    if stage == "full" and any(output.glob("*.pt")):
+        raise FileExistsError(f"Full-run checkpoints already exist in {output}. Use a fresh session.")
     output.mkdir(parents=True, exist_ok=True)
     config = dict(fold=fold, manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
                   mapping=mapping, vocabulary=vocab, source_commit=COMMIT, lr=LR, seed=SEED,
@@ -270,6 +274,8 @@ def run(fold, stage, repo, fold_dir=None, resume=None, evaluate_test=False):
     history = []
     best_wer = float("inf")
     first, last = (1, 20) if stage == "initial" else (21, 30)
+    if stage == "full":
+        first, last = 1, epochs
     if stage == "continuation":
         if resume is None:
             resume = one(p for p in INPUT.rglob("last.pt") if p.parent.name == f"mslr_fold_{fold}_initial")
@@ -315,7 +321,7 @@ def run(fold, stage, repo, fold_dir=None, resume=None, evaluate_test=False):
         write_json(output / "history.json", history)
         print(f"Fold {fold} | epoch {epoch} | dev WER {dev['wer_percent']:.2f}% | best {best_wer:.2f}%", flush=True)
 
-    if stage == "continuation" and evaluate_test:
+    if stage in {"continuation", "full"} and evaluate_test:
         best = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
         model.load_state_dict(best["model"])
         warmup = partitions["test"][:5]

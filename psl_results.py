@@ -72,13 +72,13 @@ def signer_bootstrap(rows, repeats=2000):
     return [samples[int((repeats - 1) * q)] for q in (0.025, 0.975)]
 
 
-def collect(inputs, output):
+def collect(inputs, output, *, run_stage="continuation", expected_epochs=30):
     output.mkdir(parents=True, exist_ok=True)
     folders = {}
     manifests = {}
     for fold in range(3):
         folders[fold] = one(path.parent for path in inputs.rglob("test_metrics.json")
-                            if path.parent.name == f"mslr_fold_{fold}_continuation")
+                            if path.parent.name == f"mslr_fold_{fold}_{run_stage}")
         manifests[fold] = one(path for path in inputs.rglob("manifest.csv")
                               if path.parent.name == f"fold_{fold}"
                               and (path.parent / "mapping.json").is_file())
@@ -90,8 +90,8 @@ def collect(inputs, output):
         history = json.loads((folder / "history.json").read_text(encoding="utf-8"))
         if record["fold"] != fold or config["fold"] != fold or config["manifest_sha256"] != sha256(manifests[fold]):
             raise ValueError(f"Fold {fold}: run identity or manifest mismatch")
-        if [epoch["epoch"] for epoch in history] != list(range(1, 31)):
-            raise ValueError(f"Fold {fold}: expected epochs 1–30")
+        if [epoch["epoch"] for epoch in history] != list(range(1, expected_epochs + 1)):
+            raise ValueError(f"Fold {fold}: expected epochs 1–{expected_epochs}")
         selected = min(history, key=lambda epoch: epoch["dev"]["wer_percent"])
         if selected["epoch"] != record["selected_epoch"]:
             raise ValueError(f"Fold {fold}: checkpoint is not the first minimum dev WER")
